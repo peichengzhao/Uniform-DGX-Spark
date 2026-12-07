@@ -99,15 +99,18 @@ ruff check src tests
 ```
 
 Baseline (2026-12-07, DGX aarch64), browser tests excluded: **369 passed, 9 skipped,
-0 failed** in 341s. With browser tests included the same run reports 25 errors, all in
+0 failed** in 334s. With browser tests included the same run reports 25 errors, all in
 `tests/*_browser.py`, caused by the host's snap Chromium being incompatible with glibc 2.39 —
-an environment issue, not a product regression. CI (`.github/workflows/ci.yml`) runs `ruff`
-plus the non-browser test subset.
+an environment issue, not a product regression.
 
-`tests/test_dataset_integration.py` reads adapter sources from a real EvalScope checkout; set
-`UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default `/home/dgx-spark/Downloads/evalscope`) or the module
-skips. CI pins the audited snapshot `ccb9019f` (v0.5.2+1027) and sparse-checks out only the
-directories those contract tests read.
+CI (`.github/workflows/ci.yml`) runs `ruff` plus the non-browser subset and is green since
+`8e64c8d` (run 47779641560): lint 7s, tests **365 passed, 13 skipped, 0 failed** in 169s. The
+extra CI skips are the bundled Node.js runtime and a Codex CLI that CI does not install.
+
+`tests/test_dataset_integration.py` and `tests/test_accuracy_datasets.py` read adapter sources
+from a real EvalScope checkout; set `UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default
+`/home/dgx-spark/Downloads/evalscope`) or those cases skip. CI pins the audited snapshot
+`ccb9019f` (v0.5.2+1027) and sparse-checks out only the directories the contracts read.
 
 ## 7. Known issues
 
