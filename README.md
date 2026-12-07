@@ -1,5 +1,7 @@
 # Uniform DGX Spark
 
+> 维护与交接：见 [docs/HANDOVER.md](docs/HANDOVER.md)。
+
 面向 NVIDIA DGX Spark 的本地 vLLM 模型部署与可视化管理平台。
 
 项目采用严格的阶段验收流程：每个阶段完成实现与测试后停止，只有在用户明确验收通过后才进入下一阶段。
@@ -70,3 +72,4 @@ python3 scripts/build-dsh-plugin.py --out dist
 
 DeepSeek Harness 使用生成的 `.tgz` 组合包；`.zip` 只用于源码审阅。产物还包含标准
 MCP server、配置工具和主机侧局域网/鉴权配置脚本。
+
