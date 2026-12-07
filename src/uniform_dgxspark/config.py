@@ -53,6 +53,10 @@ class Settings:
     external_access_health_interval_seconds: float = 15.0
     external_access_health_timeout_seconds: float = 8.0
     external_access_health_failure_threshold: int = 2
+    external_access_restart_backoff_initial_seconds: float = 2.0
+    external_access_restart_backoff_max_seconds: float = 300.0
+    external_access_restart_reset_seconds: float = 300.0
+    external_access_rate_limit_cooldown_seconds: float = 900.0
     startup_watchdog_seconds: float = 90.0
     arena_uvx_binary: str = "uvx"
     arena_uv_cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "uv")
@@ -158,6 +162,22 @@ class Settings:
             ),
             external_access_health_failure_threshold=int(
                 os.getenv("UNIFORM_EXTERNAL_ACCESS_HEALTH_FAILURE_THRESHOLD", "2")
+            ),
+            external_access_restart_backoff_initial_seconds=float(
+                os.getenv(
+                    "UNIFORM_EXTERNAL_ACCESS_RESTART_BACKOFF_INITIAL_SECONDS", "2"
+                )
+            ),
+            external_access_restart_backoff_max_seconds=float(
+                os.getenv("UNIFORM_EXTERNAL_ACCESS_RESTART_BACKOFF_MAX_SECONDS", "300")
+            ),
+            external_access_restart_reset_seconds=float(
+                os.getenv("UNIFORM_EXTERNAL_ACCESS_RESTART_RESET_SECONDS", "300")
+            ),
+            external_access_rate_limit_cooldown_seconds=float(
+                os.getenv(
+                    "UNIFORM_EXTERNAL_ACCESS_RATE_LIMIT_COOLDOWN_SECONDS", "900"
+                )
             ),
             startup_watchdog_seconds=float(os.getenv("UNIFORM_STARTUP_WATCHDOG_SECONDS", "90")),
             arena_uvx_binary=os.getenv("UNIFORM_ARENA_UVX_BINARY", "uvx"),

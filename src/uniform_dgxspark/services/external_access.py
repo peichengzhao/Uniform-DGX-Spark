@@ -28,6 +28,10 @@ _NAMED_TUNNEL_READY = re.compile(
     r"Registered tunnel connection|Connection\s+\S+\s+registered",
     re.IGNORECASE,
 )
+_RATE_LIMIT = re.compile(
+    r"\b429\b|rate[\s_-]?limit|too many requests",
+    re.IGNORECASE,
+)
 
 
 class ExternalAccessUnavailable(RuntimeError):
@@ -52,6 +56,7 @@ class ExternalAccessStatus:
     consecutive_health_failures: int = 0
     restart_count: int = 0
     next_retry_at: str | None = None
+    rate_limited: bool = False
 
 
 class ServiceExternalAccessManager:
@@ -77,7 +82,9 @@ class ServiceExternalAccessManager:
         health_timeout_seconds: float = 8.0,
         health_failure_threshold: int = 2,
         restart_backoff_initial_seconds: float = 2.0,
-        restart_backoff_max_seconds: float = 60.0,
+        restart_backoff_max_seconds: float = 300.0,
+        restart_backoff_reset_seconds: float = 300.0,
+        rate_limit_cooldown_seconds: float = 900.0,
     ) -> None:
         self.state_path = state_path
         self.enabled = enabled
@@ -95,6 +102,13 @@ class ServiceExternalAccessManager:
         self.restart_backoff_max_seconds = max(
             float(restart_backoff_max_seconds), self.restart_backoff_initial_seconds
         )
+        self.restart_backoff_reset_seconds = max(
+            float(restart_backoff_reset_seconds), 0.0
+        )
+        self.rate_limit_cooldown_seconds = max(
+            float(rate_limit_cooldown_seconds),
+            self.restart_backoff_max_seconds,
+        )
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._subscriptions = self._load_subscriptions()
@@ -110,6 +124,8 @@ class ServiceExternalAccessManager:
         self._restart_count = 0
         self._restart_attempts = 0
         self._next_restart_at = 0.0
+        self._healthy_since: float | None = None
+        self._rate_limited = False
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
 
@@ -141,6 +157,7 @@ class ServiceExternalAccessManager:
                     if subscribed and self._next_restart_at > time.monotonic()
                     else None
                 ),
+                rate_limited=self._rate_limited if subscribed else False,
             )
 
     def restore_for_enabled_publications(self, publication_ids: set[str]) -> None:
@@ -225,6 +242,8 @@ class ServiceExternalAccessManager:
         self._error = None
         self._tunnel_state = "starting"
         self._tunnel_connected = False
+        self._healthy_since = None
+        self._rate_limited = False
         self._log_lines.clear()
         environment = None
         if self.tunnel_token:
@@ -257,7 +276,6 @@ class ServiceExternalAccessManager:
         while time.monotonic() < deadline:
             if self._public_host and self._tunnel_connected:
                 self._tunnel_state = "running"
-                self._restart_attempts = 0
                 self._health_failures = 0
                 return
             if process.poll() is not None:
@@ -270,7 +288,6 @@ class ServiceExternalAccessManager:
                 self._condition.wait(timeout=min(remaining, 0.25))
         if self._public_host and self._tunnel_connected:
             self._tunnel_state = "running"
-            self._restart_attempts = 0
             self._health_failures = 0
             return
 
@@ -290,6 +307,16 @@ class ServiceExternalAccessManager:
             )
         if detail:
             self._error = f"{self._error}: {detail[-600:]}"
+        if self._rate_limited or _RATE_LIMIT.search(detail):
+            self._rate_limited = True
+            self._next_restart_at = (
+                time.monotonic() + self.rate_limit_cooldown_seconds
+            )
+            LOGGER.warning(
+                "Cloudflare rate limit detected while starting the tunnel; "
+                "next attempt in %.0f seconds",
+                self.rate_limit_cooldown_seconds,
+            )
         raise ExternalAccessStartError(self._error)
 
     def _build_command(self, binary: str) -> list[str]:
@@ -340,6 +367,8 @@ class ServiceExternalAccessManager:
                 host = self._extract_public_host(line)
                 with self._condition:
                     self._log_lines.append(line)
+                    if _RATE_LIMIT.search(line):
+                        self._rate_limited = True
                     if host and self._process is process:
                         self._public_host = host
                         self._tunnel_connected = True
@@ -368,6 +397,7 @@ class ServiceExternalAccessManager:
                     self._process = None
                     self._public_host = None
                     self._tunnel_connected = False
+                    self._healthy_since = None
                     self._tunnel_state = "error"
                     self._error = (
                         "cloudflared stopped unexpectedly"
@@ -386,6 +416,7 @@ class ServiceExternalAccessManager:
         self._process = None
         self._public_host = None
         self._tunnel_connected = False
+        self._healthy_since = None
         self._tunnel_state = "error"
         self._error = f"cloudflared exited with code {exit_code}"
         self._condition.notify_all()
@@ -434,6 +465,22 @@ class ServiceExternalAccessManager:
                 if self._tunnel_state == "error":
                     self._tunnel_state = "running"
                     self._error = None
+                now = time.monotonic()
+                if self._healthy_since is None:
+                    self._healthy_since = now
+                elif (
+                    now - self._healthy_since
+                    >= self.restart_backoff_reset_seconds
+                ):
+                    if self._restart_attempts or self._next_restart_at:
+                        LOGGER.info(
+                            "Cloudflare Tunnel healthy for %.0f seconds; "
+                            "resetting restart backoff",
+                            now - self._healthy_since,
+                        )
+                    self._restart_attempts = 0
+                    self._rate_limited = False
+                    self._next_restart_at = 0.0
                 return
             self._health_failures += 1
             self._error = (
@@ -462,14 +509,37 @@ class ServiceExternalAccessManager:
         except (ExternalAccessUnavailable, ExternalAccessStartError) as error:
             self._tunnel_state = "error"
             self._error = str(error)
-            self._next_restart_at = time.monotonic() + delay
-            LOGGER.warning("could not restart Cloudflare Tunnel: %s", error)
+            if self._rate_limited or _RATE_LIMIT.search(str(error)):
+                self._rate_limited = True
+                self._next_restart_at = (
+                    time.monotonic() + self.rate_limit_cooldown_seconds
+                )
+                LOGGER.warning(
+                    "Cloudflare Tunnel restart hit a rate limit; backing off "
+                    "%.0f seconds: %s",
+                    self.rate_limit_cooldown_seconds,
+                    error,
+                )
+            else:
+                self._next_restart_at = time.monotonic() + delay
+                LOGGER.warning(
+                    "could not restart Cloudflare Tunnel (next attempt in "
+                    "%.0f seconds): %s",
+                    delay,
+                    error,
+                )
             return
-        self._next_restart_at = 0.0
-        self._restart_attempts = 0
+        # Keep the attempt counter and backoff window: a process that started
+        # but dies immediately must not cause a tight restart loop. The counter
+        # is cleared only after the tunnel stays healthy for a sustained window.
+        self._next_restart_at = time.monotonic() + delay
         self._health_failures = 0
         self._error = None
-        LOGGER.info("Cloudflare Tunnel restarted successfully after: %s", reason)
+        LOGGER.info(
+            "Cloudflare Tunnel restarted after %s; next crash retry in %.0f seconds",
+            reason,
+            delay,
+        )
 
     def _probe_public_host(self, host: str) -> bool:
         request = urllib_request.Request(
@@ -520,6 +590,7 @@ class ServiceExternalAccessManager:
         self._process = None
         self._public_host = None
         self._tunnel_connected = False
+        self._healthy_since = None
         self._tunnel_state = "stopped"
         self._error = None
         self._condition.notify_all()

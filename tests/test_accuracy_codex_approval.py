@@ -68,6 +68,40 @@ def response_events(output: dict[str, Any], sequence: int) -> bytes:
     ).encode()
 
 
+def _codex_binary_with_no_daemon() -> str | None:
+    """Pick a Codex CLI that supports the flags this project launches with.
+
+    ``PATH`` may resolve to an unrelated third-party ``codex`` shim that lacks
+    ``--no-daemon`` (seen on the DGX host with a snap package). Prefer the
+    configured/project binary and verify the flag instead of failing the
+    approval test for an environment reason.
+    """
+    candidates = [
+        os.getenv("UNIFORM_TEST_CODEX"),
+        os.getenv("UNIFORM_CODEX_BINARY"),
+        shutil.which("codex"),
+        "/usr/lib/chatgpt/resources/codex",
+    ]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        resolved = shutil.which(candidate) or candidate
+        if not Path(resolved).is_file():
+            continue
+        try:
+            help_text = subprocess.run(
+                [resolved, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "--no-daemon" in help_text:
+            return resolved
+    return None
+
+
 @pytest.mark.parametrize("approved", [False, True])
 @pytest.mark.parametrize("workflow", ["accuracy", "dataset"])
 def test_installed_codex_rejects_prompt_but_calls_explicitly_approved_inspect(
@@ -79,9 +113,7 @@ def test_installed_codex_rejects_prompt_but_calls_explicitly_approved_inspect(
     definitions = (
         tool_definitions() if workflow == "accuracy" else DatasetIntegrationMCP.definitions()
     )
-    executable = os.getenv("UNIFORM_TEST_CODEX") or shutil.which("codex")
-    if not executable and Path("/usr/lib/chatgpt/resources/codex").is_file():
-        executable = "/usr/lib/chatgpt/resources/codex"
+    executable = _codex_binary_with_no_daemon()
     if not executable:
         if os.getenv("UNIFORM_REQUIRE_CODEX") == "1":
             pytest.fail("Installed Codex is required for the MCP approval regression")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -187,6 +188,51 @@ def test_start_builds_argument_list_without_shell(tmp_path: Path) -> None:
     assert "--served-model-name" in docker_run
     assert "test-model" in docker_run
     assert "--max-model-len" in docker_run
+    # P0-2: managed containers must carry a unified-memory ceiling.
+    assert "--memory" in docker_run
+    memory_index = docker_run.index("--memory")
+    memory_limit = int(docker_run[memory_index + 1])
+    assert memory_limit > 0
+    assert docker_run[docker_run.index("--memory-swap") + 1] == str(memory_limit)
+
+
+def test_high_gpu_utilization_is_clamped_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "uniform_dgxspark.services.docker_runtime.psutil.virtual_memory",
+        lambda: SimpleNamespace(
+            total=121 * 1024**3,
+            available=20 * 1024**3,
+        ),
+    )
+    database = Database(tmp_path / "uniform.db")
+    database.initialize()
+    store = DeploymentStore(database)
+    deployment = store.create(
+        DeploymentCreate.model_validate(
+            {
+                "model_id": "org/model",
+                "parameters": {
+                    "port": 18080,
+                    "local_model_path": str(tmp_path),
+                    "gpu_memory_utilization": 0.9,
+                },
+            }
+        )
+    )
+    runner = RecordingRunner()
+    runtime = DockerRuntime(runner=runner)
+
+    runtime.start(deployment, tmp_path)
+
+    docker_run = runner.calls[-1]
+    utilization = float(
+        docker_run[docker_run.index("--gpu-memory-utilization") + 1]
+    )
+    assert 0 < utilization < 0.9
+    memory_limit = int(docker_run[docker_run.index("--memory") + 1])
+    assert 4 * 1024**3 <= memory_limit <= 20 * 1024**3
 
 
 def test_list_local_images_and_detect_vllm_candidates() -> None:

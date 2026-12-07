@@ -520,6 +520,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             health_failure_threshold=(
                 resolved_settings.external_access_health_failure_threshold
             ),
+            restart_backoff_initial_seconds=(
+                resolved_settings.external_access_restart_backoff_initial_seconds
+            ),
+            restart_backoff_max_seconds=(
+                resolved_settings.external_access_restart_backoff_max_seconds
+            ),
+            restart_backoff_reset_seconds=(
+                resolved_settings.external_access_restart_reset_seconds
+            ),
+            rate_limit_cooldown_seconds=(
+                resolved_settings.external_access_rate_limit_cooldown_seconds
+            ),
         )
         download_manager = HuggingFaceDownloadManager(
             resolved_settings.models_dir,

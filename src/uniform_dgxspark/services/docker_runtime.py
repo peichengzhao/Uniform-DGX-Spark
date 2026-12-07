@@ -14,7 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+import psutil
+
 from ..schemas import DeploymentRead, LocalImageRead
+from .compatibility import clamp_gpu_memory_utilization, memory_headroom_bytes
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -259,6 +262,11 @@ class DockerRuntime:
         model_path: Path,
     ) -> list[str]:
         parameters = deployment.parameters
+        # Clamp the requested fraction to what currently fits on this host so a
+        # default 0.9 cannot reserve the whole unified memory pool.
+        utilization = clamp_gpu_memory_utilization(
+            parameters.gpu_memory_utilization
+        )
         name = self.container_name(deployment.id)
         arguments = [
             "run",
@@ -270,6 +278,7 @@ class DockerRuntime:
             "--ipc=host",
             "--label",
             f"{self.label_key}={deployment.id}",
+            *self._memory_limit_arguments(utilization),
             "-p",
             f"127.0.0.1:{parameters.port}:8000",
             "--mount",
@@ -286,7 +295,7 @@ class DockerRuntime:
             "--served-model-name",
             parameters.served_model_name or deployment.model_id,
             "--gpu-memory-utilization",
-            str(parameters.gpu_memory_utilization),
+            f"{utilization:g}",
         ]
         if parameters.max_model_len is not None:
             arguments.extend(["--max-model-len", str(parameters.max_model_len)])
@@ -295,6 +304,26 @@ class DockerRuntime:
         for extra_argument in parameters.extra_args:
             arguments.extend(shlex.split(extra_argument))
         return arguments
+
+    @staticmethod
+    def _memory_limit_arguments(utilization: float) -> list[str]:
+        """Cap a managed container at the unified-memory budget it will use.
+
+        DGX Spark has no separate VRAM: vLLM allocations live in host memory, so
+        an unconstrained container can trigger a host-wide OOM that also kills
+        the control plane. ``utilization`` is the already-clamped fraction of
+        total memory vLLM will reserve; add a fixed headroom for the CPU side.
+        """
+        try:
+            total = int(psutil.virtual_memory().total)
+        except OSError:
+            return []
+        if total <= 0:
+            return []
+        headroom = memory_headroom_bytes(total)
+        budget = int(total * utilization) + headroom
+        limit = min(max(budget, memory_headroom_bytes(total)), total)
+        return ["--memory", str(limit), "--memory-swap", str(limit)]
 
     def is_running(self, deployment_id: str) -> bool:
         name = self.container_name(deployment_id)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import queue
+import time
 from pathlib import Path
 
 import pytest
@@ -305,6 +306,122 @@ def test_public_health_failure_restarts_tunnel_and_increments_counter(
     assert status.tunnel_state == "running"
     assert status.restart_count == 1
     assert status.consecutive_health_failures == 0
+    manager.shutdown()
+
+
+def test_restart_keeps_attempt_counter_and_opens_backoff_window(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    created: list[_FakeProcess] = []
+    monkeypatch.setattr(
+        external_access.subprocess,
+        "Popen",
+        _fake_popen_factory(
+            created,
+            output=b"https://backoff-test.trycloudflare.com\n",
+        ),
+    )
+    manager = _manager(tmp_path)
+    manager.health_failure_threshold = 1
+    manager.start("publication-backoff")
+    manager._probe_public_host = lambda _host: False  # type: ignore[method-assign]
+
+    manager._watchdog_tick()
+
+    status = manager.status("publication-backoff")
+    assert status.restart_count == 1
+    # A successful start must not clear the failure counter or the backoff
+    # window, otherwise a process that dies immediately restarts in a tight loop.
+    assert manager._restart_attempts == 1
+    assert manager._next_restart_at > time.monotonic()
+    assert status.next_retry_at is not None
+
+    # While the backoff window is open the watchdog must not restart again.
+    manager._watchdog_tick()
+    assert manager.status("publication-backoff").restart_count == 1
+    manager.shutdown()
+
+
+def test_rate_limited_start_uses_long_cooldown(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    created: list[_FakeProcess] = []
+    monkeypatch.setattr(
+        external_access.subprocess,
+        "Popen",
+        _fake_popen_factory(
+            created,
+            output=(
+                b"ERR quick tunnel provisioning failed with status 429: "
+                b"[10000] Tunnelstore request failed\n"
+            ),
+        ),
+    )
+    manager = _manager(tmp_path, timeout=0.3)
+    manager.rate_limit_cooldown_seconds = 900.0
+
+    with pytest.raises(ExternalAccessStartError, match="429"):
+        manager.start("publication-429")
+
+    assert manager._rate_limited is True
+    assert manager._next_restart_at - time.monotonic() > 800
+    manager.shutdown()
+
+
+def test_repeated_failures_escalate_backoff(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    created: list[_FakeProcess] = []
+    monkeypatch.setattr(
+        external_access.subprocess,
+        "Popen",
+        _fake_popen_factory(created, exit_code=1),
+    )
+    manager = _manager(tmp_path, timeout=0.05)
+
+    with manager._lock:
+        manager._attempt_restart_locked("first failure")
+    first_retry = manager._next_restart_at
+    with manager._lock:
+        manager._next_restart_at = 0.0
+        manager._attempt_restart_locked("second failure")
+
+    assert manager._restart_attempts == 2
+    assert manager._next_restart_at > first_retry
+    manager.shutdown()
+
+
+def test_backoff_resets_only_after_sustained_health(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    created: list[_FakeProcess] = []
+    monkeypatch.setattr(
+        external_access.subprocess,
+        "Popen",
+        _fake_popen_factory(
+            created,
+            output=b"https://sustained-health.trycloudflare.com\n",
+        ),
+    )
+    manager = _manager(tmp_path)
+    manager.restart_backoff_reset_seconds = 300.0
+    manager.start("publication-health-window")
+    manager._restart_attempts = 2
+    manager._next_restart_at = time.monotonic() + 60
+    manager._probe_public_host = lambda _host: True  # type: ignore[method-assign]
+
+    manager._healthy_since = time.monotonic() - 10
+    manager._watchdog_tick()
+    assert manager._restart_attempts == 2
+
+    manager._healthy_since = time.monotonic() - 301
+    manager._watchdog_tick()
+    assert manager._restart_attempts == 0
+    assert manager._next_restart_at == 0.0
     manager.shutdown()
 
 

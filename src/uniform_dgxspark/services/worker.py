@@ -152,7 +152,22 @@ class DeploymentWorker:
             )
             model_path = self._resolve_model_path(deployment)
             self._ensure_active(deployment.id)
-            compatibility = analyze_model_directory(model_path)
+            requested_utilization = deployment.parameters.gpu_memory_utilization
+            compatibility = analyze_model_directory(
+                model_path,
+                gpu_memory_utilization=requested_utilization,
+            )
+            resolved_utilization = compatibility.gpu_memory_utilization
+            utilization_note = ""
+            if (
+                resolved_utilization is not None
+                and resolved_utilization < requested_utilization - 1e-6
+            ):
+                utilization_note = (
+                    f"; gpu_memory_utilization clamped "
+                    f"{requested_utilization:.2f}->{resolved_utilization:.2f} "
+                    "to fit available unified memory"
+                )
 
             deployment = self._transition(
                 deployment.id,
@@ -161,6 +176,7 @@ class DeploymentWorker:
                     f"{compatibility.architecture}; "
                     f"weights={compatibility.weight_bytes} bytes; "
                     f"memory estimate={compatibility.estimated_peak_bytes} bytes"
+                    f"{utilization_note}"
                 ),
                 0.55,
             )

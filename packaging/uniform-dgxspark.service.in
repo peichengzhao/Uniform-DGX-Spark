@@ -9,6 +9,11 @@ WorkingDirectory=@PROJECT_DIR@
 Environment=UNIFORM_HOST=127.0.0.1
 Environment=UNIFORM_PORT=18180
 Environment=UNIFORM_CLOUDFLARED_BINARY=@PROJECT_DIR@/.runtime/bin/cloudflared
+# Bound the control plane so a runaway process cannot exhaust the host's
+# unified memory and trigger a host-wide OOM kill.
+MemoryHigh=6G
+MemoryMax=10G
+MemorySwapMax=2G
 ExecStart=@PROJECT_DIR@/scripts/run-local.sh
 Restart=on-failure
 RestartSec=5
