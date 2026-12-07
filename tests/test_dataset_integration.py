@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import threading
@@ -18,6 +19,15 @@ from uniform_dgxspark.dataset_integration_mcp import DatasetIntegrationMCP
 from uniform_dgxspark.main import create_app
 from uniform_dgxspark.schemas import AccuracyRunCreate, AISessionCreate
 from uniform_dgxspark.services.ai_terminal import AITerminalManager
+
+_DEFAULT_EVALSCOPE_SOURCE = "/home/dgx-spark/Downloads/evalscope"
+EVALSCOPE_SOURCE = Path(
+    os.environ.get("UNIFORM_ACCURACY_EVALSCOPE_SOURCE", _DEFAULT_EVALSCOPE_SOURCE)
+)
+pytestmark = pytest.mark.skipif(
+    not (EVALSCOPE_SOURCE / "evalscope").is_dir(),
+    reason="requires an EvalScope source checkout (UNIFORM_ACCURACY_EVALSCOPE_SOURCE)",
+)
 
 
 @pytest.fixture
@@ -89,7 +99,7 @@ server.client.close()
             codex_binary=str(cli),
             api_token="browser-test-key",
             control_url=url,
-            accuracy_evalscope_source=Path("/home/dgx-spark/Downloads/evalscope"),
+            accuracy_evalscope_source=EVALSCOPE_SOURCE,
         )
     )
     with TestClient(app) as client:

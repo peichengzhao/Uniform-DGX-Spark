@@ -104,6 +104,11 @@ Baseline (2026-12-07, DGX aarch64), browser tests excluded: **369 passed, 9 skip
 an environment issue, not a product regression. CI (`.github/workflows/ci.yml`) runs `ruff`
 plus the non-browser test subset.
 
+`tests/test_dataset_integration.py` reads adapter sources from a real EvalScope checkout; set
+`UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default `/home/dgx-spark/Downloads/evalscope`) or the module
+skips. CI pins the audited snapshot `ccb9019f` (v0.5.2+1027) and sparse-checks out only the
+directories those contract tests read.
+
 ## 7. Known issues
 
 ### High priority
