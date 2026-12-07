@@ -104,8 +104,9 @@ Baseline (2026-12-07, DGX aarch64), browser tests excluded: **369 passed, 9 skip
 an environment issue, not a product regression.
 
 CI (`.github/workflows/ci.yml`) runs `ruff` plus the non-browser subset and is green since
-`8e64c8d` (run 47779641560): lint 7s, tests **365 passed, 13 skipped, 0 failed** in 169s. The
-extra CI skips are the bundled Node.js runtime and a Codex CLI that CI does not install.
+`8e64c8d` (run 47779641560): lint 7s, tests **365 passed, 13 skipped, 0 failed** in 150-169s
+(latest run 150s). The extra CI skips are the bundled Node.js runtime and a Codex CLI that CI
+does not install.
 
 `tests/test_dataset_integration.py` and `tests/test_accuracy_datasets.py` read adapter sources
 from a real EvalScope checkout; set `UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default
@@ -116,9 +117,13 @@ from a real EvalScope checkout; set `UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default
 
 ### High priority
 
-1. **EvalScope path must be persistent.** Pointing `UNIFORM_ACCURACY_EVALSCOPE_COMMAND` at
-   `/tmp/...` breaks accuracy after a reboot or tmp cleanup. Install EvalScope into a
-   persistent venv (e.g. `~/evalscope-venv`) and update the drop-in.
+1. ~~**EvalScope path must be persistent.**~~ **Resolved 2026-12-07.** The adapter verifies
+   that `<command> --version` is exactly `evalscope 0.0.0_dev` and that the source checkout is
+   at commit `ccb9019ff56fd7dcc8602f4d17b706b31228edca`; a PyPI release will not pass. Use
+   `scripts/setup-evalscope-pinned.sh` to build `~/evalscope-pinned-venv` from the pinned
+   source (~1.4 GB), then point the drop-in at
+   `UNIFORM_ACCURACY_EVALSCOPE_COMMAND=/home/dgx-spark/evalscope-pinned-venv/bin/evalscope`.
+   Never install into `/tmp`; it is wiped on reboot.
 2. **Container memory limits.** On unified-memory GB10 hosts, a single container can exhaust
    all memory and trigger a host-wide OOM. Apply `--memory`/`--memory-swap` to every workload.
 3. **Production drift.** If the deployment directory is not a git checkout, live code can
