@@ -104,9 +104,9 @@ Baseline (2026-12-07, DGX aarch64), browser tests excluded: **369 passed, 9 skip
 an environment issue, not a product regression.
 
 CI (`.github/workflows/ci.yml`) runs `ruff` plus the non-browser subset and is green since
-`8e64c8d` (run 47779641560): lint 7s, tests **365 passed, 13 skipped, 0 failed** in 150-169s
-(latest run 150s). The extra CI skips are the bundled Node.js runtime and a Codex CLI that CI
-does not install.
+`8e64c8d` (run 47779641560): lint 7s, tests **365 passed, 13 skipped, 0 failed** in 146-169s
+across runs (`8e9e945`: lint 13s, pytest 146s). The extra CI skips are the bundled Node.js
+runtime and a Codex CLI that CI does not install.
 
 `tests/test_dataset_integration.py` and `tests/test_accuracy_datasets.py` read adapter sources
 from a real EvalScope checkout; set `UNIFORM_ACCURACY_EVALSCOPE_SOURCE` (default
