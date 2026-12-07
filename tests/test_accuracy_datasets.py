@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from uniform_dgxspark.services.evalscope_accuracy import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_EVALSCOPE_SOURCE = "/home/dgx-spark/Downloads/evalscope"
 
 
 def test_catalog_is_complete_pinned_and_does_not_expand_execution(client: TestClient) -> None:
@@ -49,7 +51,9 @@ def test_catalog_is_complete_pinned_and_does_not_expand_execution(client: TestCl
 
 
 def test_catalog_export_reproduces_snapshot_without_loading_evalscope() -> None:
-    source = Path("/home/dgx-spark/Downloads/evalscope")
+    source = Path(
+        os.environ.get("UNIFORM_ACCURACY_EVALSCOPE_SOURCE", _DEFAULT_EVALSCOPE_SOURCE)
+    )
     if not (source / "evalscope/benchmarks/_index.json").is_file():
         pytest.skip("Pinned local EvalScope source is not available")
     spec = importlib.util.spec_from_file_location(
@@ -63,7 +67,9 @@ def test_catalog_export_reproduces_snapshot_without_loading_evalscope() -> None:
 
 
 def test_amc_can_propose_single_subset_two_sample_zero_shot_probe() -> None:
-    source = Path("/home/dgx-spark/Downloads/evalscope")
+    source = Path(
+        os.environ.get("UNIFORM_ACCURACY_EVALSCOPE_SOURCE", _DEFAULT_EVALSCOPE_SOURCE)
+    )
     if not (source / "evalscope/benchmarks/amc/amc_adapter.py").is_file():
         pytest.skip("Pinned local EvalScope source is not available")
     manager = DatasetIntegrationManager(
