@@ -23,9 +23,6 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      # Dataset-contract tests read adapter sources from a real EvalScope checkout.
-      UNIFORM_ACCURACY_EVALSCOPE_SOURCE: ${{ runner.temp }}/evalscope
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -51,4 +48,6 @@ jobs:
       - name: Unit tests (browser tests need a workstation Chromium)
         env:
           PYTHONPATH: src
+          # Dataset-contract tests read adapter sources from a real EvalScope checkout.
+          UNIFORM_ACCURACY_EVALSCOPE_SOURCE: ${{ runner.temp }}/evalscope
         run: pytest -q --ignore-glob='*_browser.py'
