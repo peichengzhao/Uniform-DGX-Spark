@@ -3,7 +3,8 @@ import { FitAddon } from "/static/vendor/node_modules/@xterm/addon-fit/lib/addon
 import html2canvas from "/static/vendor/node_modules/html2canvas/dist/html2canvas.esm.js";
 import { initFeishuNotifications, loadFeishuNotifications } from "/static/feishu.js?v=20261027-feishu-pkce";
 
-const state = { deployments: [], aiServices: [], aiServicesApiAvailable: null, aiServiceStopping: new Set(), images: [], localModels: [], benchmarks: [], aiBenchmarkSessions: [], arenaRuns: [], arenaExpandedIds: new Set(), arenaToggledIds: new Set(), arenaBaselineDetail: null, arenaBaselinePresetKey: null, arenaRuntimeProfile: null, arenaRuntimeTargetKey: null, arenaLogId: null, arenaLogTimer: null, accuracyRuns: [], accuracyAvailable: null, accuracyLoading: false, accuracyDetailId: null, accuracyDetailTimer: null, selectedId: null, detailMetricsTimer: null, eventSource: null, aiSessions: [], aiProviders: [], aiSessionId: null, aiSessionTaskType: null, aiSessionCategory: null, aiSessionFocusId: null, aiSessionPending: null, aiSessionSubmitting: false, aiSessionResuming: false, aiDeployTarget: null, aiOneClickPending: false, aiOneClickRequest: null, terminal: null, fitAddon: null, terminalSocket: null, aiAutoResume: null, aiChatView: localStorage.getItem("uniform-ai-chat-view") === "terminal" ? "terminal" : "chat", aiConversation: null, aiConversationTimer: null, aiConversationLoading: false, aiConversationSignature: "", aiChatLocalMessages: [], aiChatSending: false, serviceLogSocket: null, serviceLogSource: null, serviceLogResourceId: null, serviceLogPollTimer: null, serviceLogLastUpdate: 0, serviceLogs: "", serviceTelemetry: null, serviceLogsPaused: false, servicePublicationTarget: null, servicePublicationStatus: null, servicePublicationGeneration: 0, servicePublicationBusy: false, servicePublicationFocus: "lan" };
+const state = { deployments: [], aiServices: [], aiServicesApiAvailable: null, aiServiceStopping: new Set(), images: [], localModels: [], benchmarks: [], aiBenchmarkSessions: [], arenaRuns: [], arenaExpandedIds: new Set(), arenaToggledIds: new Set(), arenaBaselineDetail: null, arenaBaselinePresetKey: null, arenaRuntimeProfile: null, arenaRuntimeTargetKey: null, arenaLogId: null, arenaLogTimer: null, accuracyRuns: [], accuracyAvailable: null, accuracyLoading: false, accuracyDetailId: null, accuracyDetailTimer: null, selectedId: null, detailMetricsTimer: null, aiSessions: [], aiProviders: [], aiSessionId: null, aiSessionTaskType: null, aiSessionCategory: null, aiSessionFocusId: null, aiSessionPending: null, aiSessionSubmitting: false, aiSessionResuming: false, aiDeployTarget: null, aiOneClickPending: false, aiOneClickRequest: null, terminal: null, fitAddon: null, terminalSocket: null, aiAutoResume: null, aiChatView: localStorage.getItem("uniform-ai-chat-view") === "terminal" ? "terminal" : "chat", aiConversation: null, aiConversationTimer: null, aiConversationLoading: false, aiConversationSignature: "", aiChatLocalMessages: [], aiChatSending: false, serviceLogSocket: null, serviceLogSource: null, serviceLogResourceId: null, serviceLogPollTimer: null, serviceLogLastUpdate: 0, serviceLogs: "", serviceTelemetry: null, serviceLogsPaused: false, servicePublicationTarget: null, servicePublicationStatus: null, servicePublicationGeneration: 0, servicePublicationBusy: false, servicePublicationFocus: "lan" };
+Object.assign(state, {localModelsLoading: null, localModelsScanning: false, localModelScanTimer: null, localModelRoots: [], localModelRetryCount: 0});
 const statusLabels = {
   queued: "等待中", preflight: "环境检查", downloading_model: "下载模型",
   pulling_image: "准备镜像", starting_container: "启动容器", loading_model: "加载模型",
@@ -18,21 +19,34 @@ const terminalStatuses = new Set(["stopped","failed","cancelled"]);
 async function api(path, options = {}, retried = false) {
   const token = sessionStorage.getItem("uniform_api_token");
   const auth = token ? {"X-API-Key": token} : {};
-  const {headers={},...requestOptions}=options;
-  const response = await fetch(path, {...requestOptions,headers:{"Content-Type":"application/json",...auth,...headers}});
-  if (response.status === 401 && !retried) {
-    const entered = window.prompt("请输入 Uniform API Key");
-    if (entered) { sessionStorage.setItem("uniform_api_token", entered); return api(path, options, true); }
+  const {headers={},timeoutMs=20000,...requestOptions}=options;
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),timeoutMs);
+  try {
+    const response = await fetch(path, {...requestOptions,signal:controller.signal,headers:{"Content-Type":"application/json",...auth,...headers}});
+    if (response.status === 401 && !retried) {
+      const entered = window.prompt("请输入 Uniform API Key");
+      if (entered) { sessionStorage.setItem("uniform_api_token", entered); return api(path, options, true); }
+    }
+    if (!response.ok) {
+      let message = `${response.status} ${response.statusText}`;
+      try { const body = await response.json(); message = body.detail || message; } catch (_) {}
+      const error = new Error(message); error.status = response.status; throw error;
+    }
+    if (response.status === 204) return null;
+    const body = await response.text();
+    if (!body.trim()) return null;
+    return JSON.parse(body);
+  } catch (error) {
+    if (error.name === "AbortError") {
+      const timeoutError = new Error("请求超时，请稍后重试");
+      timeoutError.name = "TimeoutError";
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  if (!response.ok) {
-    let message = `${response.status} ${response.statusText}`;
-    try { const body = await response.json(); message = body.detail || message; } catch (_) {}
-    const error = new Error(message); error.status = response.status; throw error;
-  }
-  if (response.status === 204) return null;
-  const body = await response.text();
-  if (!body.trim()) return null;
-  return JSON.parse(body);
 }
 
 async function apiBlob(path, options = {}, retried = false) {
@@ -50,6 +64,10 @@ async function apiBlob(path, options = {}, retried = false) {
     const error = new Error(message); error.status = response.status; throw error;
   }
   return response.blob();
+}
+
+async function apiWithTimeout(path, options = {}, timeoutMs = 20000) {
+  return api(path, {...options, timeoutMs});
 }
 
 function escapeHtml(value) {
@@ -350,37 +368,57 @@ async function runAction(id, action) {
   catch (error) { toast(error.message, true); }
 }
 
+let deploymentsLoading = null;
 async function loadDeployments() {
-  const includeArchived=document.querySelector("#show-archived-services")?.checked===true;
-  try { const [deployments,services]=await Promise.all([api(`/api/v1/deployments?limit=200&include_archived=${includeArchived}`),fetchAiServices()]);renderDeployments(deployments);renderAiServices(services);setConnection(true); }
-  catch (_) { setConnection(false); }
+  if(deploymentsLoading) return deploymentsLoading;
+  deploymentsLoading=(async()=>{
+    const includeArchived=document.querySelector("#show-archived-services")?.checked===true;
+    try { const [deployments,services]=await Promise.all([api(`/api/v1/deployments?limit=200&include_archived=${includeArchived}`),fetchAiServices()]);renderDeployments(deployments);renderAiServices(services);setConnection(true); }
+    catch (_) { refreshConnection(); }
+    finally { deploymentsLoading=null; }
+  })();
+  return deploymentsLoading;
 }
 
+let aiServicesRequest = null;
 async function fetchAiServices() {
-  const includeArchived=document.querySelector("#show-archived-services")?.checked===true;
-  try { const services=await api(`/api/v1/ai/services?limit=200&include_archived=${includeArchived}`);state.aiServicesApiAvailable=true;return services; }
-  catch (error) {
-    if(error.status!==404) throw error;
-    state.aiServicesApiAvailable=false;
-    const sessions=await api(`/api/v1/ai/sessions?limit=200&include_archived=${includeArchived}`);
-    const results=await Promise.allSettled(sessions.items.map(item=>api(`/api/v1/ai/sessions/${item.id}/result`)));
-    const items=results.flatMap((entry,index)=>entry.status==="fulfilled"?[{session_id:sessions.items[index].id,linked_deployment_id:sessions.items[index].deployment_id,display_name:sessions.items[index].display_name,target_model_id:sessions.items[index].target_model_id,engine:entry.value.engine,container_name:entry.value.container_name,image:entry.value.image,port:entry.value.port,result_status:entry.value.status,runtime_status:entry.value.status==="verified"?"running":"verification_failed",health_reachable:entry.value.status==="verified",container_running:entry.value.status==="verified",updated_at:entry.value.updated_at}]:[]);
-    return {items,total:items.length};
-  }
+  if(aiServicesRequest) return aiServicesRequest;
+  aiServicesRequest=(async()=>{
+    const includeArchived=document.querySelector("#show-archived-services")?.checked===true;
+    try { const services=await api(`/api/v1/ai/services?limit=200&include_archived=${includeArchived}`);state.aiServicesApiAvailable=true;return services; }
+    catch (error) {
+      if(error.status!==404) throw error;
+      state.aiServicesApiAvailable=false;
+      const sessions=await api(`/api/v1/ai/sessions?limit=200&include_archived=${includeArchived}`);
+      const results=await Promise.allSettled(sessions.items.map(item=>api(`/api/v1/ai/sessions/${item.id}/result`)));
+      const items=results.flatMap((entry,index)=>entry.status==="fulfilled"?[{session_id:sessions.items[index].id,linked_deployment_id:sessions.items[index].deployment_id,display_name:sessions.items[index].display_name,target_model_id:sessions.items[index].target_model_id,engine:entry.value.engine,container_name:entry.value.container_name,image:entry.value.image,port:entry.value.port,result_status:entry.value.status,runtime_status:entry.value.status==="verified"?"running":"verification_failed",health_reachable:entry.value.status==="verified",container_running:entry.value.status==="verified",updated_at:entry.value.updated_at}]:[]);
+      return {items,total:items.length};
+    }
+  })();
+  try { return await aiServicesRequest; }
+  finally { aiServicesRequest = null; }
 }
 
+let aiServicesLoading = null;
 async function loadAiServices() {
-  try { renderAiServices(await fetchAiServices()); }
-  catch (_) {}
+  if(aiServicesLoading) return aiServicesLoading;
+  aiServicesLoading=(async()=>{
+    try { renderAiServices(await fetchAiServices()); }
+    catch (_) {}
+    finally { aiServicesLoading=null; }
+  })();
+  return aiServicesLoading;
 }
 
-function connectEvents() {
-  state.eventSource?.close();
-  const includeArchived=document.querySelector("#show-archived-services")?.checked===true;
-  const source = new EventSource(`/api/v1/events/stream?include_archived=${includeArchived}`); state.eventSource = source;
-  source.onopen = () => setConnection(true);
-  source.addEventListener("deployments", event => { renderDeployments(JSON.parse(event.data)); loadAiServices(); setConnection(true); });
-  source.onerror = () => setConnection(false);
+let connectionCheck = null;
+async function refreshConnection() {
+  if(connectionCheck) return connectionCheck;
+  connectionCheck=(async()=>{
+    try { await api("/api/v1/health",{timeoutMs:5000}); setConnection(true); }
+    catch (_) { setConnection(false); }
+    finally { connectionCheck=null; }
+  })();
+  return connectionCheck;
 }
 
 function setConnection(online) {
@@ -647,7 +685,6 @@ document.querySelector("#deploy-form").addEventListener("submit", async event =>
 document.querySelector("#refresh-deployments").addEventListener("click", loadDeployments);
 document.querySelector("#show-archived-services").addEventListener("change",()=>{
   loadDeployments();
-  if(!sessionStorage.getItem("uniform_api_token")) connectEvents();
 });
 document.querySelector("#close-detail").addEventListener("click", closeDetail);
 document.querySelector("#drawer-backdrop").addEventListener("click", closeDetail);
@@ -751,12 +788,45 @@ document.querySelector("#image-search").addEventListener("input", renderImages);
 document.querySelector("#image-sort").addEventListener("change", renderImages);
 document.querySelector("#vllm-images-only").addEventListener("change", renderImages);
 
-async function loadLocalModels() {
-  const button=document.querySelector("#refresh-local-models"); button.disabled=true; button.textContent="正在扫描…";
-  try {
-    const data=await api("/api/v1/local-models"); state.localModels=data.items; renderLocalModels(data);
-  } catch(error) { toast(`读取本地模型失败：${error.message}`,true); }
-  finally { button.disabled=false; button.textContent="刷新模型"; }
+async function loadLocalModels({force=false,quiet=false}={}) {
+  if(state.localModelsLoading) {
+    if(!force) return state.localModelsLoading;
+    try { await state.localModelsLoading; } catch (_) {}
+  }
+  const button=document.querySelector("#refresh-local-models");
+  state.localModelsLoading=(async()=>{
+    button.disabled=true; button.textContent="正在扫描…";
+    try {
+      const data=await apiWithTimeout("/api/v1/local-models",{},15000);
+      state.localModels=data.items||[];
+      state.localModelRetryCount=0;
+      if(!data.scanning) {
+        try { localStorage.setItem("uniform-local-models-cache-v1",JSON.stringify({roots:data.roots,items:data.items,total:data.total,total_bytes:data.total_bytes,errors:data.errors||{}})); } catch (_) {}
+      }
+      renderLocalModels(data);
+    } catch(error) {
+      state.localModelsScanning=false;
+      if(state.localModelScanTimer){clearTimeout(state.localModelScanTimer);state.localModelScanTimer=null;}
+      let cached=null;
+      try { cached=JSON.parse(localStorage.getItem("uniform-local-models-cache-v1")||"null"); } catch (_) {}
+      if(cached?.items?.length) {
+        state.localModels=cached.items;
+        renderLocalModels({...cached,roots:state.localModelRoots.length?state.localModelRoots:cached.roots,scanning:false,scan_error:null,cached:true});
+      } else if(quiet) {
+        document.querySelector("#local-model-summary").textContent=`${state.localModelRoots.length} 个目录 · 正在后台扫描模型…`;
+      }
+      toast(quiet?"目录已添加，模型列表正在后台更新，稍后会自动刷新":`读取本地模型失败：${error.message}`,!quiet);
+      if(error.name==="TimeoutError"&&state.localModelRetryCount<1){
+        state.localModelRetryCount+=1;
+        setTimeout(()=>loadLocalModels({force:true,quiet}),2500);
+      }
+    } finally {
+      state.localModelsLoading=null;
+      if(state.localModelsScanning) { button.disabled=true; button.textContent="正在扫描…"; }
+      else { button.disabled=false; button.textContent="刷新模型"; }
+    }
+  })();
+  return state.localModelsLoading;
 }
 function localModelDownloadLabel(item) {
   const expected=Number(item.expected_weight_bytes||0),downloaded=Number(item.downloaded_weight_bytes||0);
@@ -766,17 +836,44 @@ function localModelDownloadLabel(item) {
   return "未完成";
 }
 function localModelStatusLabel(item) { return item.status==="ready"?"可部署":(item.status_reason||"需检查"); }
-function renderLocalModels(data) {
-  document.querySelector("#local-model-summary").textContent=`${data.roots.length} 个目录 · ${data.total} 个模型 · ${formatBytes(data.total_bytes)}`;
-  document.querySelector("#local-model-roots").innerHTML=data.roots.map(root=>`<span class="root-chip" title="${escapeHtml(root.path)}"><span>${escapeHtml(root.path)}</span><button class="remove-model-root" data-path="${escapeHtml(root.path)}" title="仅从列表移除，不删除文件">×</button></span>`).join("");
-  const errors=Object.entries(data.errors||{}); document.querySelector("#local-model-errors").innerHTML=errors.map(([path,message])=>`<div class="form-error">${escapeHtml(path)}：${escapeHtml(message)}</div>`).join("");
-  document.querySelector("#empty-local-models").style.display=data.items.length?"none":"block";
-  document.querySelector("#local-model-list").innerHTML=data.items.map(item=>{const ready=item.status==="ready",expectedFiles=Number(item.weight_files||0)+Number(item.missing_weight_files||0),disabled=ready?"":`disabled title="${escapeHtml(item.status_reason||"模型文件不完整，暂不可部署")}"`;return `<article class="local-model-card"><div class="local-model-head"><span class="model-disk-icon">◫</span><div><h3 title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</h3><small title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</small></div><span class="compatibility ${ready?"likely":"experimental"}" title="${escapeHtml(item.status_reason||"")}">${escapeHtml(localModelStatusLabel(item))}</span></div><div class="model-tags"><span>${escapeHtml(item.architecture||item.model_type||"未知架构")}</span>${item.quantization?`<span>${escapeHtml(item.quantization)}</span>`:""}${item.weight_format?`<span>${escapeHtml(item.weight_format)}</span>`:""}</div><div class="local-model-meta"><div><span>模型大小</span><strong title="包含 Git LFS 声明的完整权重大小">${formatBytes(item.total_bytes)}</strong></div><div><span>下载进度</span><strong class="${ready?"":"incomplete"}">${localModelDownloadLabel(item)}</strong></div><div><span>可用权重</span><strong>${item.usable_weight_files||0} / ${expectedFiles}</strong></div><div><span>配置/分词器</span><strong>${item.has_config?"✓":"—"} / ${item.has_tokenizer?"✓":"—"}</strong></div></div><div class="catalog-actions"><button class="primary one-click-deploy" data-model="${escapeHtml(item.name)}" data-local-path="${escapeHtml(item.path)}" ${disabled}>一键部署 <span>→</span></button></div></article>`;}).join("");
-  document.querySelectorAll(".remove-model-root").forEach(button=>button.addEventListener("click",async()=>{ if(!window.confirm("仅从页面移除此目录？模型文件不会被删除。")) return; try { await api(`/api/v1/local-models/roots?path=${encodeURIComponent(button.dataset.path)}`,{method:"DELETE"}); await loadLocalModels(); } catch(error){ toast(error.message,true); } }));
-  document.querySelectorAll("#local-model-list .one-click-deploy").forEach(button=>button.addEventListener("click",()=>openOneClickDeploy(button.dataset)));
+function restoreLocalModelCache() {
+  try {
+    const cached=JSON.parse(localStorage.getItem("uniform-local-models-cache-v1")||"null");
+    if(!cached?.items?.length) return false;
+    state.localModels=cached.items;
+    renderLocalModels({...cached,scanning:false,scan_error:null,cached:true});
+    return true;
+  } catch (_) { return false; }
 }
-document.querySelector("#refresh-local-models").addEventListener("click",loadLocalModels);
-document.querySelector("#local-model-root-form").addEventListener("submit",async event=>{ event.preventDefault(); const input=event.target.elements.path; try { await api("/api/v1/local-models/roots",{method:"POST",body:JSON.stringify({path:input.value})}); input.value=""; await loadLocalModels(); toast("本地模型目录已添加"); } catch(error){ toast(`添加失败：${error.message}`,true); } });
+function renderLocalModelRoots(roots) {
+  state.localModelRoots=roots||[];
+  document.querySelector("#local-model-roots").innerHTML=state.localModelRoots.map(root=>`<span class="root-chip" title="${escapeHtml(root.path)}"><span>${escapeHtml(root.path)}</span><button class="remove-model-root" data-path="${escapeHtml(root.path)}" title="仅从列表移除，不删除文件">×</button></span>`).join("");
+  document.querySelectorAll(".remove-model-root").forEach(button=>button.addEventListener("click",async()=>{ if(!window.confirm("仅从页面移除此目录？模型文件不会被删除。")) return; try { await api(`/api/v1/local-models/roots?path=${encodeURIComponent(button.dataset.path)}`,{method:"DELETE"}); await loadLocalModels({force:true}); } catch(error){ toast(error.message,true); } }));
+}
+function renderLocalModels(data) {
+  const scanning=Boolean(data.scanning);
+  const roots=Array.isArray(data.roots)?data.roots:[];
+  const items=Array.isArray(data.items)?data.items:[];
+  state.localModelsScanning=scanning;
+  if(state.localModelScanTimer){clearTimeout(state.localModelScanTimer);state.localModelScanTimer=null;}
+  document.querySelector("#local-model-summary").textContent=scanning?`${roots.length} 个目录 · 正在扫描模型文件…`:`${roots.length} 个目录 · ${data.total} 个模型 · ${formatBytes(data.total_bytes)}${data.cached?" · 上次缓存":""}`;
+  renderLocalModelRoots(roots);
+  const errors=Object.entries(data.errors||{});
+  const scanError=data.scan_error?`<div class="form-error">扫描失败：${escapeHtml(data.scan_error)}</div>`:"";
+  document.querySelector("#local-model-errors").innerHTML=errors.map(([path,message])=>`<div class="form-error">${escapeHtml(path)}：${escapeHtml(message)}</div>`).join("")+scanError;
+  const empty=document.querySelector("#empty-local-models");
+  if(items.length) empty.style.display="none";
+  else {
+    empty.style.display="block";
+    empty.querySelector("h3").textContent=scanning?"正在扫描模型目录":"还没有本地模型";
+    empty.querySelector("p").textContent=scanning?"外接盘较大时首次扫描可能需要一些时间，结果会自动更新。":"添加一个包含模型权重子目录的绝对路径。";
+  }
+  document.querySelector("#local-model-list").innerHTML=items.map(item=>{const ready=item.status==="ready",expectedFiles=Number(item.weight_files||0)+Number(item.missing_weight_files||0),disabled=ready?"":`disabled title="${escapeHtml(item.status_reason||"模型文件不完整，暂不可部署")}"`;return `<article class="local-model-card"><div class="local-model-head"><span class="model-disk-icon">◫</span><div><h3 title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</h3><small title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</small></div><span class="compatibility ${ready?"likely":"experimental"}" title="${escapeHtml(item.status_reason||"")}">${escapeHtml(localModelStatusLabel(item))}</span></div><div class="model-tags"><span>${escapeHtml(item.architecture||item.model_type||"未知架构")}</span>${item.quantization?`<span>${escapeHtml(item.quantization)}</span>`:""}${item.weight_format?`<span>${escapeHtml(item.weight_format)}</span>`:""}</div><div class="local-model-meta"><div><span>模型大小</span><strong title="包含 Git LFS 声明的完整权重大小">${formatBytes(item.total_bytes)}</strong></div><div><span>下载进度</span><strong class="${ready?"":"incomplete"}">${localModelDownloadLabel(item)}</strong></div><div><span>可用权重</span><strong>${item.usable_weight_files||0} / ${expectedFiles}</strong></div><div><span>配置/分词器</span><strong>${item.has_config?"✓":"—"} / ${item.has_tokenizer?"✓":"—"}</strong></div></div><div class="catalog-actions"><button class="primary one-click-deploy" data-model="${escapeHtml(item.name)}" data-local-path="${escapeHtml(item.path)}" ${disabled}>一键部署 <span>→</span></button></div></article>`;}).join("");
+  document.querySelectorAll("#local-model-list .one-click-deploy").forEach(button=>button.addEventListener("click",()=>openOneClickDeploy(button.dataset)));
+  if(scanning) state.localModelScanTimer=setTimeout(()=>loadLocalModels(),3000);
+}
+document.querySelector("#refresh-local-models").addEventListener("click",()=>loadLocalModels());
+document.querySelector("#local-model-root-form").addEventListener("submit",async event=>{ event.preventDefault(); const input=event.target.elements.path; const submit=event.target.querySelector('button[type="submit"]'); const path=input.value.trim(); if(!path){toast("请输入模型目录的绝对路径",true);input.focus();return;} submit.disabled=true;submit.textContent="正在添加…"; try { const root=await apiWithTimeout("/api/v1/local-models/roots",{method:"POST",body:JSON.stringify({path})},15000); input.value=""; renderLocalModelRoots([...state.localModelRoots.filter(item=>item.path!==root.path),root]); document.querySelector("#local-model-summary").textContent=`${state.localModelRoots.length} 个目录 · 扫描请求已提交，可刷新查看结果`; toast("目录已添加，正在扫描模型"); await loadLocalModels({force:true,quiet:true}); } catch(error){ toast(`添加失败：${error.message}`,true); } finally { submit.disabled=false;submit.textContent="添加目录"; } });
 
 function formatCompact(value) { return new Intl.NumberFormat("zh-CN", {notation:"compact", maximumFractionDigits:1}).format(Number(value || 0)); }
 function formatCatalogDate(value) { if(!value) return "时间未知"; const date=new Date(value); return Number.isNaN(date.getTime())?"时间未知":date.toLocaleDateString("zh-CN",{year:"numeric",month:"2-digit",day:"2-digit"}); }
@@ -3132,6 +3229,7 @@ document.querySelector("#close-service-logs").addEventListener("click",closeServ
 serviceLogDialog.addEventListener("close",()=>{state.serviceLogSocket?.close(1000);state.serviceLogSocket=null;clearInterval(state.serviceLogPollTimer);state.serviceLogPollTimer=null;state.serviceLogSource=null;state.serviceLogResourceId=null;});
 
 setInterval(() => {
+  if(document.visibilityState === "hidden") return;
   const deploymentView=document.querySelector("#view-deployments").classList.contains("active");
   const performanceView=document.querySelector("#view-arena").classList.contains("active");
   const accuracyView=document.querySelector("#view-accuracy").classList.contains("active");
@@ -3144,23 +3242,23 @@ setInterval(() => {
 }, 3000);
 async function bootstrap() {
   try {
-    const authStatus = await fetch("/api/v1/auth/status").then(response => response.json());
+    const authStatus = await fetch("/api/v1/auth/status",{signal:AbortSignal.timeout(5000)}).then(response => response.json());
     if (authStatus.required && !sessionStorage.getItem("uniform_api_token")) {
       const entered = window.prompt("请输入 Uniform API Key");
       if (entered) sessionStorage.setItem("uniform_api_token", entered);
     }
   } catch (_) {}
   await loadAiExecutionOptions();
-  await loadDeployments();
-  await loadImages();
-  await loadLocalModels();
+  restoreLocalModelCache();
+  await Promise.allSettled([loadDeployments(), loadImages(), loadLocalModels(), refreshConnection()]);
   populateAiDeployments();
-  if (sessionStorage.getItem("uniform_api_token")) setInterval(loadDeployments, 1500);
-  else connectEvents();
+  setInterval(()=>{ if(document.visibilityState !== "hidden") loadDeployments(); }, 6000);
+  setInterval(()=>{ if(document.visibilityState !== "hidden") refreshConnection(); }, 10000);
+  document.addEventListener("visibilitychange",()=>{ if(document.visibilityState === "visible") { loadDeployments(); refreshConnection(); } });
 }
 bootstrap().then(async () => {
   await refreshUiEditorStatus();
-  setInterval(() => refreshUiEditorStatus(true), 1500);
+  setInterval(() => { if(document.visibilityState !== "hidden") refreshUiEditorStatus(true); }, 3000);
 });
 
 const uiEditorState = {
@@ -3686,41 +3784,47 @@ function positionUiEditHighlight(element) {
   uiEditHighlight.hidden = false;
 }
 
+let uiEditorStatusLoading = null;
 async function refreshUiEditorStatus(silent = false) {
-  try {
-    const status = await api("/api/v1/ui-editor/status");
-    const previousAppliedJobId = uiEditorState.lastAppliedJobId;
-    uiEditorState.activeJobId = status.active_job_id;
-    uiEditorState.lastAppliedJobId = status.last_applied_job_id;
-    document.querySelector("#ui-edit-undo").hidden = !status.last_applied_job_id;
-    document.querySelector("#ui-edit-history").hidden = false;
-    if (!status.enabled) throw new Error("服务端已关闭可视化 UI 编辑");
-    if (!status.provider_available) throw new Error("Codex CLI 当前不可用");
-    if (status.active_job_id && !uiEditorState.pollTimer) {
-      document.querySelector("#ui-edit-toolbar-status").textContent = "AI 修改任务运行中…";
-      uiEditorState.pollTimer = setInterval(() => pollUiEdit(status.active_job_id), 1000);
-      pollUiEdit(status.active_job_id);
-    }
-    const alreadyReloaded = sessionStorage.getItem("uniform_ui_edit_reloaded_job");
-    if (
-      uiEditorState.statusInitialized
-      && status.last_applied_job_id
-      && status.last_applied_job_id !== previousAppliedJobId
-      && status.last_applied_job_id !== alreadyReloaded
-    ) {
-      const applied = await api(`/api/v1/ui-edits/${status.last_applied_job_id}`);
-      if (["applied", "applied_with_warnings"].includes(applied.status)) {
-        const suffix = applied.warnings.length ? `，有 ${applied.warnings.length} 条检查提示` : "";
-        reloadAfterUiEdit(applied, `UI 已更新：${applied.changed_files.join("、")}${suffix}`);
+  if(uiEditorStatusLoading) return uiEditorStatusLoading;
+  uiEditorStatusLoading=(async()=>{
+    try {
+      const status = await api("/api/v1/ui-editor/status");
+      const previousAppliedJobId = uiEditorState.lastAppliedJobId;
+      uiEditorState.activeJobId = status.active_job_id;
+      uiEditorState.lastAppliedJobId = status.last_applied_job_id;
+      document.querySelector("#ui-edit-undo").hidden = !status.last_applied_job_id;
+      document.querySelector("#ui-edit-history").hidden = false;
+      if (!status.enabled) throw new Error("服务端已关闭可视化 UI 编辑");
+      if (!status.provider_available) throw new Error("Codex CLI 当前不可用");
+      if (status.active_job_id && !uiEditorState.pollTimer) {
+        document.querySelector("#ui-edit-toolbar-status").textContent = "AI 修改任务运行中…";
+        uiEditorState.pollTimer = setInterval(() => pollUiEdit(status.active_job_id), 1000);
+        pollUiEdit(status.active_job_id);
       }
+      const alreadyReloaded = sessionStorage.getItem("uniform_ui_edit_reloaded_job");
+      if (
+        uiEditorState.statusInitialized
+        && status.last_applied_job_id
+        && status.last_applied_job_id !== previousAppliedJobId
+        && status.last_applied_job_id !== alreadyReloaded
+      ) {
+        const applied = await api(`/api/v1/ui-edits/${status.last_applied_job_id}`);
+        if (["applied", "applied_with_warnings"].includes(applied.status)) {
+          const suffix = applied.warnings.length ? `，有 ${applied.warnings.length} 条检查提示` : "";
+          reloadAfterUiEdit(applied, `UI 已更新：${applied.changed_files.join("、")}${suffix}`);
+        }
+      }
+      uiEditorState.statusInitialized = true;
+      return true;
+    } catch (error) {
+      document.querySelector("#ui-edit-toolbar-status").textContent = error.message;
+      if (!silent) toast(error.message, true);
+      return false;
     }
-    uiEditorState.statusInitialized = true;
-    return true;
-  } catch (error) {
-    document.querySelector("#ui-edit-toolbar-status").textContent = error.message;
-    if (!silent) toast(error.message, true);
-    return false;
-  }
+  })();
+  try { return await uiEditorStatusLoading; }
+  finally { uiEditorStatusLoading = null; }
 }
 
 function setUiEditing(enabled) {

@@ -4,6 +4,8 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,9 +24,11 @@ TOKENIZER_FILES = {
 }
 LFS_POINTER_MAX_BYTES = 1024
 LFS_OID_PATTERN = re.compile(r"^sha256:([0-9a-f]{64})$")
+IGNORED_DISCOVERY_DIRECTORIES = {"node_modules", "site-packages", "dist-packages"}
+SCAN_CACHE_SECONDS = 10.0
+SCAN_WAIT_SECONDS = 2.5
 MODEL_DISCOVERY_MAX_DEPTH = 2
 SNAPSHOT_DISCOVERY_MAX_DEPTH = 3
-IGNORED_DISCOVERY_DIRECTORIES = {"node_modules", "site-packages", "dist-packages"}
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,13 @@ class LocalModelRootError(ValueError):
 class LocalModelService:
     def __init__(self, database: Database) -> None:
         self.database = database
+        self._scan_condition = threading.Condition()
+        self._cached_inventory: LocalModelInventory | None = None
+        self._cached_at = 0.0
+        self._scanning = False
+        self._scan_started_at: datetime | None = None
+        self._scan_error: str | None = None
+        self._scan_generation = 0
 
     def add_root(self, value: str | Path) -> LocalModelRootRead:
         path = self._validate_root(value)
@@ -59,6 +70,7 @@ class LocalModelService:
                 (str(path), now),
             )
             connection.commit()
+        self._invalidate_cache()
         return next(root for root in self.list_roots() if root.path == str(path))
 
     def seed_roots(self, paths: tuple[Path, ...]) -> None:
@@ -70,6 +82,8 @@ class LocalModelService:
         with self.database.connect() as connection:
             cursor = connection.execute("DELETE FROM local_model_roots WHERE path = ?", (path,))
             connection.commit()
+        if cursor.rowcount > 0:
+            self._invalidate_cache()
         return cursor.rowcount > 0
 
     def list_roots(self) -> list[LocalModelRootRead]:
@@ -85,7 +99,62 @@ class LocalModelService:
             for row in rows
         ]
 
-    def scan(self) -> LocalModelInventory:
+    def inventory(self, wait_seconds: float = SCAN_WAIT_SECONDS) -> LocalModelInventory:
+        """Return a cached inventory without letting a slow external disk block the UI.
+
+        Scans run in the background. A request waits briefly for a cold scan so small
+        directories still render immediately, then returns ``scanning=true`` so the page can
+        poll for the final result.
+        """
+
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        while True:
+            with self._scan_condition:
+                if self._cache_is_fresh_locked():
+                    return self._snapshot_locked()
+                if not self._scanning:
+                    self._start_scan_locked()
+                while self._scanning:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return self._snapshot_locked()
+                    self._scan_condition.wait(remaining)
+                snapshot = self._snapshot_locked()
+                if (
+                    snapshot.scanning
+                    or snapshot.scan_error
+                    or self._cached_inventory is not None
+                    or time.monotonic() >= deadline
+                ):
+                    return snapshot
+
+    def scan(self, *, force: bool = False) -> LocalModelInventory:
+        """Return a complete inventory, waiting for any in-flight background scan."""
+
+        for _ in range(3):
+            with self._scan_condition:
+                if not force and self._cache_is_fresh_locked():
+                    return self._snapshot_locked()
+                if self._scanning:
+                    self._scan_condition.wait_for(lambda: not self._scanning, timeout=300)
+                    if not force and self._cached_inventory is not None:
+                        return self._snapshot_locked()
+                if self._scanning:
+                    raise LocalModelRootError("local model scan is still running")
+                self._scanning = True
+                self._scan_started_at = utc_now()
+                generation = self._scan_generation
+            inventory, error = self._run_scan()
+            self._finish_scan(generation, inventory, error)
+            if error is not None:
+                raise LocalModelRootError(error)
+            assert inventory is not None
+            with self._scan_condition:
+                if generation == self._scan_generation:
+                    return self._snapshot_locked()
+        raise LocalModelRootError("local model roots changed repeatedly during scan")
+
+    def _scan_roots(self) -> LocalModelInventory:
         roots = self.list_roots()
         items: list[LocalModelRead] = []
         errors: dict[str, str] = {}
@@ -114,9 +183,84 @@ class LocalModelService:
             errors=errors,
         )
 
+    def _run_scan(self) -> tuple[LocalModelInventory | None, str | None]:
+        try:
+            return self._scan_roots(), None
+        except Exception as error:  # The API must report scan failures instead of hanging.
+            return None, str(error) or type(error).__name__
+
+    def _start_scan_locked(self) -> None:
+        self._scanning = True
+        self._scan_started_at = utc_now()
+        generation = self._scan_generation
+        thread = threading.Thread(
+            target=self._background_scan,
+            args=(generation,),
+            name="uniform-local-model-scan",
+            daemon=True,
+        )
+        thread.start()
+
+    def _background_scan(self, generation: int) -> None:
+        inventory, error = self._run_scan()
+        self._finish_scan(generation, inventory, error)
+
+    def _finish_scan(
+        self,
+        generation: int,
+        inventory: LocalModelInventory | None,
+        error: str | None,
+    ) -> None:
+        with self._scan_condition:
+            if generation != self._scan_generation:
+                self._scan_error = None
+            elif error is None and inventory is not None:
+                self._cached_inventory = inventory
+                self._cached_at = time.monotonic()
+                self._scan_error = None
+            else:
+                self._scan_error = error or "local model scan failed"
+            self._scanning = False
+            self._scan_started_at = None
+            self._scan_condition.notify_all()
+
+    def _invalidate_cache(self) -> None:
+        with self._scan_condition:
+            self._scan_generation += 1
+            self._cached_inventory = None
+            self._cached_at = 0.0
+            self._scan_error = None
+            self._scan_condition.notify_all()
+
+    def _cache_is_fresh_locked(self) -> bool:
+        return (
+            self._cached_inventory is not None
+            and not self._scanning
+            and time.monotonic() - self._cached_at < SCAN_CACHE_SECONDS
+        )
+
+    def _snapshot_locked(self) -> LocalModelInventory:
+        if self._cached_inventory is not None:
+            return self._cached_inventory.model_copy(
+                update={
+                    "scanning": self._scanning,
+                    "scan_started_at": self._scan_started_at,
+                    "scan_error": self._scan_error,
+                }
+            )
+        return LocalModelInventory(
+            roots=self.list_roots(),
+            items=[],
+            total=0,
+            total_bytes=0,
+            scanning=self._scanning,
+            scan_started_at=self._scan_started_at,
+            scan_error=self._scan_error,
+        )
+
     def get_registered_model(self, value: str | Path) -> LocalModelRead:
         requested = Path(value).expanduser().resolve(strict=True)
-        inventory = self.scan()
+        inventory = self.scan(force=True)
         for item in inventory.items:
             if Path(item.path).resolve() == requested:
                 return item
@@ -190,10 +334,11 @@ class LocalModelService:
             except OSError:
                 continue
             for revision in revisions:
-                if cls._is_discoverable_directory(revision) and cls._has_model_markers(
+                if not cls._is_discoverable_directory(revision) or not cls._has_model_markers(
                     revision
                 ):
-                    add_candidate(revision)
+                    continue
+                add_candidate(revision)
         return sorted(candidates, key=lambda path: str(path.relative_to(root)))
 
     @staticmethod
@@ -326,6 +471,8 @@ class LocalModelService:
 
     @staticmethod
     def _model_display_name(path: Path, root: Path) -> str:
+        """Use the repository name for models nested under Hugging Face snapshots."""
+
         try:
             relative_parts = path.relative_to(root).parts
         except ValueError:

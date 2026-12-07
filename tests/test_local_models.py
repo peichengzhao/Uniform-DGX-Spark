@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -117,6 +118,103 @@ def test_local_model_roots_are_configurable_and_read_only(tmp_path: Path) -> Non
         assert removed.json() == {"removed": True}
         assert marker.read_bytes() == b"weights"
         assert client.get("/api/v1/local-models").json()["total"] == 0
+
+
+def test_local_model_inventory_does_not_block_on_slow_scan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    models = tmp_path / "models"
+    create_model(models, "ready-nvfp4")
+    app = create_app(Settings(data_dir=tmp_path / "data", worker_enabled=False))
+
+    with TestClient(app) as client:
+        added = client.post("/api/v1/local-models/roots", json={"path": str(models)})
+        assert added.status_code == 201
+
+        service = app.state.local_models
+        original_scan = service._scan_roots
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_scan():
+            started.set()
+            assert release.wait(timeout=10)
+            return original_scan()
+
+        monkeypatch.setattr(service, "_scan_roots", slow_scan)
+        began = time.monotonic()
+        try:
+            first = client.get("/api/v1/local-models")
+            elapsed = time.monotonic() - began
+            assert first.status_code == 200
+            assert elapsed < 5
+            assert first.json()["scanning"] is True
+            assert first.json()["items"] == []
+            assert first.json()["roots"][0]["path"] == str(models.resolve())
+            assert started.wait(timeout=2)
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 5
+        payload = {}
+        while time.monotonic() < deadline:
+            payload = client.get("/api/v1/local-models").json()
+            if payload["scanning"] is False:
+                break
+            time.sleep(0.05)
+        assert payload["scanning"] is False
+        assert payload["total"] == 1
+        assert payload["items"][0]["name"] == "ready-nvfp4"
+
+
+def test_adding_root_during_scan_discards_stale_result(
+    tmp_path: Path, monkeypatch
+) -> None:
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    create_model(first_root, "first-model")
+    create_model(second_root, "second-model")
+    app = create_app(Settings(data_dir=tmp_path / "data", worker_enabled=False))
+
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/v1/local-models/roots", json={"path": str(first_root)}
+        ).status_code == 201
+        service = app.state.local_models
+        original_scan = service._scan_roots
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_first_scan():
+            if not started.is_set():
+                started.set()
+                assert release.wait(timeout=10)
+            return original_scan()
+
+        monkeypatch.setattr(service, "_scan_roots", slow_first_scan)
+        try:
+            first = client.get("/api/v1/local-models").json()
+            assert first["scanning"] is True
+            assert started.wait(timeout=2)
+            assert client.post(
+                "/api/v1/local-models/roots", json={"path": str(second_root)}
+            ).status_code == 201
+        finally:
+            release.set()
+
+        deadline = time.monotonic() + 10
+        payload = {}
+        while time.monotonic() < deadline:
+            payload = client.get("/api/v1/local-models").json()
+            if payload["scanning"] is False and payload["total"] == 2:
+                break
+            time.sleep(0.05)
+        assert payload["scanning"] is False
+        assert payload["total"] == 2
+        assert {item["name"] for item in payload["items"]} == {
+            "first-model",
+            "second-model",
+        }
 
 
 def test_interrupted_git_lfs_weight_reports_declared_size_and_partial_download(

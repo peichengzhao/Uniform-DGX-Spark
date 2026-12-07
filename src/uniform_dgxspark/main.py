@@ -896,33 +896,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             total=total,
         )
 
+    event_stream_counts: dict[str, int] = {}
+
     @application.get("/api/v1/events/stream", include_in_schema=False)
     async def event_stream(
         request: Request,
         include_archived: bool = Query(default=False),
-    ) -> StreamingResponse:
+    ) -> Response:
+        client_key = request.client.host if request.client else "unknown"
+        active_streams = event_stream_counts.get(client_key, 0)
+        if active_streams >= 2:
+            return Response(status_code=204, headers={"Cache-Control": "no-store"})
+        event_stream_counts[client_key] = active_streams + 1
+
         async def generate() -> AsyncIterator[str]:
-            last_payload = ""
-            while not await request.is_disconnected():
-                store: DeploymentStore = request.app.state.store
-                items, total = store.list(limit=200, offset=0, include_archived=include_archived)
-                runtime: DockerRuntime = request.app.state.runtime
-                payload = json.dumps(
-                    {
-                        "items": [
-                            _deployment_with_live_status(item, runtime).model_dump(mode="json")
-                            for item in items
-                        ],
-                        "total": total,
-                    },
-                    separators=(",", ":"),
-                )
-                if payload != last_payload:
-                    yield f"event: deployments\ndata: {payload}\n\n"
-                    last_payload = payload
+            try:
+                last_payload = ""
+                while not await request.is_disconnected():
+                    store: DeploymentStore = request.app.state.store
+                    items, total = store.list(
+                        limit=200, offset=0, include_archived=include_archived
+                    )
+                    runtime: DockerRuntime = request.app.state.runtime
+                    payload = json.dumps(
+                        {
+                            "items": [
+                                _deployment_with_live_status(item, runtime).model_dump(
+                                    mode="json"
+                                )
+                                for item in items
+                            ],
+                            "total": total,
+                        },
+                        separators=(",", ":"),
+                    )
+                    if payload != last_payload:
+                        yield f"event: deployments\ndata: {payload}\n\n"
+                        last_payload = payload
+                    else:
+                        yield ": keep-alive\n\n"
+                    await asyncio.sleep(1)
+            finally:
+                remaining = event_stream_counts.get(client_key, 1) - 1
+                if remaining > 0:
+                    event_stream_counts[client_key] = remaining
                 else:
-                    yield ": keep-alive\n\n"
-                await asyncio.sleep(1)
+                    event_stream_counts.pop(client_key, None)
 
         return StreamingResponse(
             generate(),
@@ -1465,7 +1484,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/v1/local-models", response_model=LocalModelInventory)
     def local_models(request: Request) -> LocalModelInventory:
         service: LocalModelService = request.app.state.local_models
-        return service.scan()
+        return service.inventory()
 
     @application.post(
         "/api/v1/local-models/roots",

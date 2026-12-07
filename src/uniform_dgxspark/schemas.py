@@ -1550,6 +1550,9 @@ class LocalModelInventory(BaseModel):
     total: int
     total_bytes: int
     errors: dict[str, str] = Field(default_factory=dict)
+    scanning: bool = False
+    scan_started_at: datetime | None = None
+    scan_error: str | None = None
 
 
 class SSHNodeCreate(BaseModel):
